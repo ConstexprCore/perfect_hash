@@ -26,6 +26,7 @@
 #include <ConstexprCore/detail/lsx_compare.h>
 #include <ConstexprCore/detail/simd16.h>
 #include <ConstexprCore/wide_perfect_hash.h>
+#include <ConstexprCore/direct_perfect_hash.h>
 
 // MaxKeyLen > 32: fixed-count 16-byte SIMD chunk comparison (branchless in the
 // key length) instead of the scalar byte loop. On by default wherever a SIMD
@@ -974,6 +975,22 @@ consteval auto make_perfect_set_from_phf(
 // make_perfect_map
 // ============================================================================
 
+namespace detail {
+template <typename ValueT, typename... KVs>
+consteval auto make_classic_map() {
+    constexpr std::size_t N = sizeof...(KVs);
+    constexpr std::array<std::string_view, N> keys{KVs::key...};
+
+    constexpr std::array<ValueT, N> values{static_cast<ValueT>(KVs::value)...};
+
+    // Compute PHF once (determines table size + all data)
+    constexpr auto data = detail::compute_phf<N>(keys);
+    constexpr std::size_t M = data.table_size;
+    constexpr std::size_t MaxLen = detail::max_key_length(keys) > 0 ? detail::max_key_length(keys) : 1;
+    return perfect_hash_map<N, ValueT, M, MaxLen>{keys, values, data};
+}
+} // namespace detail
+
 template <typename... KVs>
 consteval auto make_perfect_map() {
     constexpr std::size_t N = sizeof...(KVs);
@@ -985,15 +1002,25 @@ consteval auto make_perfect_map() {
         // See prefer_wide_container above.
         return make_wide_perfect_map<detail::kv_keys_v<KVs...>, detail::kv_values_v<ValueT, KVs...>>();
     } else {
-    constexpr std::array<std::string_view, N> keys{KVs::key...};
-
-    constexpr std::array<ValueT, N> values{static_cast<ValueT>(KVs::value)...};
-
-    // Compute PHF once (determines table size + all data)
-    constexpr auto data = detail::compute_phf<N>(keys);
-    constexpr std::size_t M = data.table_size;
-    constexpr std::size_t MaxLen = detail::max_key_length(keys) > 0 ? detail::max_key_length(keys) : 1;
-    return perfect_hash_map<N, ValueT, M, MaxLen>{keys, values, data};
+#if CONSTEXPRCORE_USE_DIRECT_MAP
+        // Prefer the direct lookup; the classic container takes every set it
+        // has no plan for (the empty key, scattered single bytes, sets whose
+        // bounded search fails).
+        constexpr auto& direct_keys = detail::kv_keys_v<KVs...>;
+        constexpr auto& direct_values = detail::kv_values_v<ValueT, KVs...>;
+        if constexpr (detail::direct_is_byte_range(direct_keys)) {
+            return direct_byte_range_map<N, ValueT, detail::direct_lowest_byte(direct_keys)>{direct_keys, direct_values};
+        } else {
+            constexpr auto plan = detail::direct_build<direct_keys>();
+            if constexpr (plan.found) {
+                return direct_perfect_hash_map<N, ValueT, plan>{direct_keys, direct_values};
+            } else {
+                return detail::make_classic_map<ValueT, KVs...>();
+            }
+        }
+#else
+        return detail::make_classic_map<ValueT, KVs...>();
+#endif
     }
 }
 
