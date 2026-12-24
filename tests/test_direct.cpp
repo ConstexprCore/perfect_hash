@@ -98,6 +98,7 @@ struct page_end {
     char* end() { return base + page; }
 #else
     std::vector<char> base = std::vector<char>(4096);
+    page_end() = default;
     char* end() { return base.data() + base.size(); }
 #endif
     page_end(const page_end&) = delete;
