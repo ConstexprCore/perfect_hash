@@ -1,4 +1,4 @@
-/* auto-generated on 2026-12-24 16:39:31 -0500. Do not edit! */
+/* auto-generated on 2026-12-24 17:25:12 -0500. Do not edit! */
 /*
  * ConstexprCore perfect_hash 0.5.1 — single-header amalgamation.
  *
@@ -3772,6 +3772,18 @@ constexprcore_really_inline const char* direct_offset(const char* p, std::size_t
     return reinterpret_cast<const char*>(reinterpret_cast<std::uintptr_t>(p) + off);
 }
 
+// Bytes [off, off + 8) of a key of len bytes, zero-padded, reading nothing past
+// the key's end. It may read up to 8 bytes before p, so p must be more than 8
+// bytes into its page.
+constexprcore_really_inline std::uint64_t direct_load_word_at_page_end(const char* p, std::uint64_t off, std::uint64_t len) noexcept {
+    const auto wanted = static_cast<std::int64_t>(off);
+    const auto last = static_cast<std::int64_t>(len) - 8;
+    const std::int64_t from = last < wanted ? last : wanted;
+    const std::int64_t excess = wanted - from < 8 ? wanted - from : 8;
+    // Two shifts, because one shift by 64 bits would not clear the word.
+    return direct_load<8>(direct_offset(p, static_cast<std::size_t>(from))) >> (4 * excess) >> (4 * excess);
+}
+
 struct direct_key {
     const char* data;
     std::uint64_t len;
@@ -3806,8 +3818,9 @@ constexprcore_really_inline std::uint64_t direct_zero_if_too_long(std::uint64_t 
     return len;
 }
 
-// GCC would otherwise move the two scalar window compares into a vector
-// register, which costs more than it saves.
+// Returns v, but the optimizer cannot tell. Among other things this stops GCC
+// from moving the two scalar window compares into a vector register, which
+// costs more than it saves.
 constexprcore_really_inline std::uint64_t direct_keep_scalar(std::uint64_t v) noexcept {
     __asm__("" : "+r"(v));
     return v;
@@ -3883,6 +3896,15 @@ constexprcore_really_inline __m128i direct_masked_eq(const char* p, const char* 
     const __m128i eq = _mm_cmpeq_epi8(key, sse2_load_mapped_16(row + I * 16));
     if constexpr (I + 1 < Plan.window_count) return _mm_and_si128(eq, direct_masked_eq<Plan, I + 1>(p, mask, row));
     else return eq;
+}
+
+// direct_masked_eq for a key that ends near a page end, 8 bytes at a time.
+template <direct_plan Plan, std::uint64_t I = 0>
+constexprcore_really_inline std::uint64_t direct_page_end_diff(const char* p, const char* row, std::uint64_t len) noexcept {
+    constexpr std::uint64_t off = direct_row_source<Plan>(I * 8, 0, 0);
+    const std::uint64_t diff = direct_load_word_at_page_end(p, off, len) ^ direct_load<8>(row + I * 8);
+    if constexpr (I + 1 < Plan.window_count * 2) return diff | direct_page_end_diff<Plan, I + 1>(p, row, len);
+    else return diff;
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -4045,17 +4067,26 @@ struct direct_perfect_hash_map {
     }
 
     [[nodiscard]] constexprcore_really_inline std::size_t find_masked_chunks_(const char* p, std::uint64_t len) const noexcept {
-        alignas(16) char copy[2 * SPAN];
+        alignas(16) char copy[SPAN];
         if (detail::direct_known_short<SPAN>(p)) {
             std::memset(copy, 0, SPAN);
             for (std::uint64_t i = 0; i < len; ++i) copy[i] = p[i];
             p = copy;
         } else if (detail::direct_crosses_page<SPAN>(p)) [[unlikely]] {
-            // As in find_masked_word_: take the SPAN bytes that end where the
-            // key ends, then read them back from the key's first byte on.
-            std::memcpy(copy, detail::direct_offset(p, len - SPAN), SPAN);
-            std::memset(copy + SPAN, 0, SPAN);
-            p = copy + SPAN - len;
+            // No copy to the stack: reading one back in larger pieces than it
+            // was written in would stall.
+            // The length is hidden so that GCC does not compute len << shift
+            // before the branch for both paths, which slows the common one.
+            len = detail::direct_keep_scalar(len);
+            std::uint64_t feature;
+            if constexpr (Plan.feature == detail::direct_feature::back) {
+                feature = load_feature_(p, len);
+            } else {
+                feature = detail::direct_load_word_at_page_end(p, Plan.feature_offset, len);
+                if constexpr (Plan.feature == detail::direct_feature::front) feature &= detail::direct_word_masks[Plan.feature_size];
+            }
+            const std::size_t slot = detail::direct_slot(Plan, feature + (len << Plan.length_shift));
+            return detail::direct_page_end_diff<Plan>(p, rows_[slot].data(), len) == 0 ? slot : NO_SLOT;
         }
         const std::size_t slot = detail::direct_slot(Plan, load_feature_(p, len) + (len << Plan.length_shift));
         const char* mask = detail::direct_sliding_mask_v<SPAN>.bytes + SPAN - len;
