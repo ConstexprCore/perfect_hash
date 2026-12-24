@@ -20,6 +20,7 @@ add_executable(phf_tests
     test_classic_review.cpp
     test_page_edges.cpp
     test_key_length.cpp
+    test_direct.cpp
 )
 
 target_link_libraries(phf_tests PRIVATE

@@ -1,4 +1,4 @@
-/* auto-generated on 2026-11-14 23:42:17 +0000. Do not edit! */
+/* auto-generated on 2026-12-24 17:25:12 -0500. Do not edit! */
 /*
  * ConstexprCore perfect_hash 0.5.1 — single-header amalgamation.
  *
@@ -18,6 +18,8 @@
  *   ConstexprCore/detail/simd16.h
  *   ConstexprCore/wide_perfect_hash.h
  *   ConstexprCore/detail/wide_generator.h
+ *   ConstexprCore/direct_perfect_hash.h
+ *   ConstexprCore/detail/direct_generator.h
  */
 
 /* begin file ConstexprCore/perfect_hash.h */
@@ -3248,6 +3250,936 @@ consteval auto make_wide_perfect_index_map() {
 
 #endif // CONSTEXPRCORE_WIDE_PERFECT_HASH_H
 /* end file ConstexprCore/wide_perfect_hash.h */
+/* begin file ConstexprCore/direct_perfect_hash.h */
+#ifndef CONSTEXPRCORE_DIRECT_PERFECT_HASH_H
+#define CONSTEXPRCORE_DIRECT_PERFECT_HASH_H
+
+// ============================================================================
+// direct_perfect_hash_map: the x86-64 map behind make_perfect_map.
+//
+// The classic lookup reads association tables to find the slot, then checks
+// the key bytes and the length. Here the planner (detail/direct_generator.h)
+// finds a hash that needs no table, and proves at compile time that comparing
+// the row is enough:
+//
+//     load key bytes -> bit field or multiply -> slot
+//     compare the row at that slot -> hit or miss (the only branch that
+//                                     depends on the key's contents)
+//
+// An out-of-range length must not become a second, unpredictable branch, so it
+// is handled with a cmov. Compilers turn the equivalent ternaries back into
+// branches, which is why those few instructions are inline assembly.
+//
+// Measured on x86-64 with GCC and Clang only; other targets keep the classic
+// container. Define CONSTEXPRCORE_USE_DIRECT_MAP to 0 to opt out.
+// ============================================================================
+
+/* skipped duplicate ConstexprCore/detail/sse2_compare.h */
+
+#ifndef CONSTEXPRCORE_USE_DIRECT_MAP
+#if CONSTEXPRCORE_HAS_SSE2 && defined(__GNUC__) && defined(__x86_64__) && __SIZEOF_POINTER__ == 8
+#define CONSTEXPRCORE_USE_DIRECT_MAP 1
+#else
+#define CONSTEXPRCORE_USE_DIRECT_MAP 0
+#endif
+#endif
+
+#if CONSTEXPRCORE_USE_DIRECT_MAP
+
+/* begin file ConstexprCore/detail/direct_generator.h */
+#ifndef CONSTEXPRCORE_DETAIL_DIRECT_GENERATOR_H
+#define CONSTEXPRCORE_DETAIL_DIRECT_GENERATOR_H
+
+// ============================================================================
+// Compile-time planner for direct_perfect_hash_map.
+//
+// A plan answers two questions for one key set:
+//   * hash:    which few key bytes (the "feature") pick the slot, and whether a
+//              plain bit field of them is enough or a multiply is needed;
+//   * compare: how the slot's stored row is matched against the key.
+//
+// Every accepted plan also proves that the row compare alone decides the
+// lookup, so the runtime needs neither a length table nor an empty-slot test:
+//   * no input of another length can match a stored row in the slot that input
+//     hashes to (length_is_implied);
+//   * every empty slot holds a row whose own bytes hash somewhere else
+//     (empty_row_picker).
+//
+// The search is bounded. When it finds nothing, plan.found is false and the
+// factories fall back to the classic container.
+// ============================================================================
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace ConstexprCore::detail {
+
+enum class direct_compare : std::uint8_t {
+    masked_word,   // MaxKeyLen <= 8: one zero-padded 64-bit word
+    masked_chunks, // zero-padded 16-byte chunks
+    windows,       // fixed-width windows that never leave the key; the last one
+                   // is anchored at the key's end and may overlap the others
+};
+
+enum class direct_feature : std::uint8_t {
+    word,  // up to 8 bytes at feature_offset, zeroed past the key's end
+    front, // feature_size bytes at feature_offset
+    back,  // feature_size bytes ending feature_offset before the key's end
+};
+
+struct direct_plan {
+    std::uint64_t multiplier{};     // 0: the slot is a bit field of the feature
+    std::uint64_t bit_shift{};
+    std::uint64_t table_size{};
+    std::uint64_t min_len{};
+    std::uint64_t max_len{};
+    std::uint64_t row_size{};
+    std::uint64_t window_size{};
+    std::uint64_t window_count{};
+    std::uint64_t feature_size{};
+    std::uint64_t feature_offset{};
+    std::uint64_t length_shift{};
+    direct_compare compare{};
+    direct_feature feature{};
+    bool short_keys_differ{};       // no key equals a zero-padded input shorter than min_len
+    bool found{};
+    char fill_byte{};               // not the first byte of any key of min_len bytes
+};
+
+// Every table up to the small limit is tried before any larger one, even if the
+// larger one would avoid a multiply: the rows compete with the caller for L1.
+inline constexpr std::uint64_t direct_small_table_bytes = 8192;
+inline constexpr std::uint64_t direct_max_table_bytes = 32768;
+inline constexpr std::uint64_t direct_max_bit_field_slots = 1024;
+inline constexpr std::uint64_t direct_max_slots = direct_max_table_bytes / 8;
+inline constexpr std::uint64_t direct_seeds_per_size = 384;
+
+constexpr std::uint64_t direct_load_bytes(const char* p, std::uint64_t count) noexcept {
+    std::uint64_t v = 0;
+    for (std::uint64_t i = 0; i < count; ++i)
+        v |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[i])) << (8 * i);
+    return v;
+}
+
+// v = feature + (len << length_shift)
+constexprcore_really_inline constexpr std::uint64_t direct_slot(const direct_plan& plan, std::uint64_t v) noexcept {
+    if (plan.multiplier == 0) return (v >> plan.bit_shift) & (plan.table_size - 1);
+    return plan.table_size == 1 ? 0 : (v * plan.multiplier) >> (64 - std::countr_zero(plan.table_size));
+}
+
+// v for a key given as plain bytes; the runtime computes it with wide loads.
+constexpr std::uint64_t direct_value_of_bytes(const direct_plan& plan, const char* p, std::uint64_t len) noexcept {
+    std::uint64_t feature = 0;
+    if (plan.feature == direct_feature::word) {
+        const std::uint64_t left = len > plan.feature_offset ? len - plan.feature_offset : 0;
+        if (left > 0) feature = direct_load_bytes(p + plan.feature_offset, left < 8 ? left : 8);
+    } else if (plan.feature == direct_feature::front) {
+        feature = direct_load_bytes(p + plan.feature_offset, plan.feature_size);
+    } else {
+        feature = direct_load_bytes(p + len - plan.feature_size - plan.feature_offset, plan.feature_size);
+    }
+    return feature + (len << plan.length_shift);
+}
+
+// Two ways to keep an out-of-range length from reading the wrong bytes. If
+// this returns true, the length only selects a mask, so a too-long key can use
+// the all-zero mask. Otherwise the length also moves a load, and the runtime
+// swaps in a dummy key instead.
+constexpr bool direct_length_only_masks(const direct_plan& plan) noexcept {
+    return plan.compare != direct_compare::windows &&
+           (plan.feature == direct_feature::word ||
+            (plan.feature == direct_feature::front && plan.short_keys_differ));
+}
+
+// Bytes covered by the masked chunks; the last chunk may overlap its neighbour.
+constexpr std::uint64_t direct_span(const direct_plan& plan) noexcept {
+    return plan.max_len < 16 ? 16 : plan.max_len;
+}
+
+constexpr std::uint64_t direct_window_start(const direct_plan& plan, std::uint64_t i, std::uint64_t len) noexcept {
+    const std::uint64_t last = len - plan.window_size;
+    return last < i * plan.window_size ? last : i * plan.window_size;
+}
+
+// Windows that cover the feature also fix its bytes. Inputs with equal windows
+// then differ in v only by the length term.
+constexpr bool direct_feature_in_window(const direct_plan& plan) noexcept {
+    return plan.compare == direct_compare::windows && plan.feature_offset + plan.feature_size <= plan.window_size;
+}
+
+// v for the only input of `len` bytes whose windows equal those stored for
+// `key`. The planner rejects a plan when its slot is the slot of `key` itself.
+template <std::size_t Padded>
+constexpr std::uint64_t direct_value_of_lookalike(const direct_plan& plan, const char* key, std::uint64_t key_len, std::uint64_t len) noexcept {
+    char input[Padded]{};
+    const std::uint64_t tail = len - plan.window_size;
+    auto matching_byte = [&](std::uint64_t pos) {
+        if (pos >= tail) return key[key_len - plan.window_size + pos - tail];
+        return key[direct_window_start(plan, pos / plan.window_size, key_len) + pos % plan.window_size];
+    };
+    for (std::uint64_t i = 0; i < plan.feature_offset + plan.feature_size; ++i) {
+        input[i] = matching_byte(i);
+        input[len - 1 - i] = matching_byte(len - 1 - i);
+    }
+    return direct_value_of_bytes(plan, input, len);
+}
+
+// Chooses, for every empty slot, a filler row that no input hashing to that
+// slot can equal.
+template <std::size_t Padded>
+struct direct_empty_row_picker {
+    static constexpr std::uint64_t CANDIDATES = 32;
+
+    std::uint8_t choice[direct_max_slots]{};
+    bool used[direct_max_slots]{};
+
+    static constexpr std::array<char, Padded> candidate_bytes(const direct_plan& plan, std::uint64_t c) noexcept {
+        std::array<char, Padded> bytes{};
+        for (std::uint64_t i = 0; i < plan.max_len; ++i)
+            bytes[i] = static_cast<char>(255 - c * 5 + (c & 3) * i);
+        return bytes;
+    }
+
+    constexpr bool pick(const direct_plan& plan) {
+        const bool masked = plan.compare != direct_compare::windows;
+        std::uint64_t remaining = 0;
+        for (std::uint64_t s = 0; s < plan.table_size; ++s) remaining += !used[s];
+        for (std::uint64_t c = 0; c < CANDIDATES && remaining > 0; ++c) {
+            const auto bytes = candidate_bytes(plan, c);
+            // A masked input shorter than max_len ends in a zero byte, so a
+            // non-zero last byte leaves max_len as the only length to check.
+            if (masked && bytes[plan.max_len - 1] == 0) continue;
+            const std::uint64_t base = direct_value_of_bytes(plan, bytes.data(), plan.max_len);
+            const bool same_feature = masked || direct_feature_in_window(plan);
+            bool reachable[direct_max_slots]{};
+            for (std::uint64_t len = masked ? plan.max_len : plan.min_len; len <= plan.max_len; ++len)
+                reachable[direct_slot(plan, same_feature ? base + ((len - plan.max_len) << plan.length_shift)
+                                                         : direct_value_of_lookalike<Padded>(plan, bytes.data(), plan.max_len, len))] = true;
+            for (std::uint64_t s = 0; s < plan.table_size; ++s) {
+                if (used[s] || reachable[s]) continue;
+                used[s] = true;
+                choice[s] = static_cast<std::uint8_t>(c);
+                --remaining;
+            }
+        }
+        return remaining == 0;
+    }
+};
+
+template <std::size_t N, std::size_t Padded>
+struct direct_planner {
+    // Plain arrays: std::array's operator[] is a call, and calls count against
+    // the compilers' constexpr step limits.
+    char keys[N][Padded]{};
+    std::uint64_t lens[N]{};
+    // Length without trailing zero bytes: masked to at least this many bytes,
+    // an input can still equal the key's zero-padded row.
+    std::uint64_t trimmed_lens[N]{};
+    std::uint64_t values[N]{};      // direct_slot's input for each key
+    std::uint64_t slots[N]{};
+    // Inputs of other lengths that would match key i's row: entries
+    // [lookalike_end[i - 1], lookalike_end[i]).
+    std::uint64_t lookalikes[N * (Padded + 1)]{};
+    std::uint64_t lookalike_end[N]{};
+    bool lookalikes_ready = false;
+    std::uint32_t stamps[direct_max_slots]{};
+    std::uint32_t stamp = 0;
+    // Table sizes, in slots, that the current pass may use.
+    std::uint64_t fewest_slots = 0;
+    std::uint64_t most_slots = 0;
+    // Units of roughly one key visited. It keeps a hopeless search inside the
+    // compilers' default constexpr limits.
+    std::uint64_t budget;
+
+    constexpr direct_planner(const std::array<std::string_view, N>& source, std::uint64_t work) : budget{work} {
+        for (std::size_t i = 0; i < N; ++i) {
+            lens[i] = source[i].size();
+            for (std::size_t c = 0; c < source[i].size(); ++c) keys[i][c] = source[i][c];
+            trimmed_lens[i] = lens[i];
+            while (trimmed_lens[i] > 0 && keys[i][trimmed_lens[i] - 1] == 0) --trimmed_lens[i];
+            spend(2 * lens[i]);
+        }
+    }
+
+    constexpr bool spend(std::uint64_t work) {
+        budget = budget > work ? budget - work : 0;
+        return budget != 0;
+    }
+
+    constexpr bool is_perfect(const direct_plan& plan) {
+        ++stamp;
+        for (std::size_t i = 0; i < N; ++i) {
+            const std::uint64_t s = direct_slot(plan, values[i]);
+            if (stamps[s] == stamp) { spend(i + 1); return false; }
+            stamps[s] = stamp;
+            slots[i] = s;
+        }
+        spend(N);
+        return true;
+    }
+
+    constexpr void collect_values(const direct_plan& plan) {
+        for (std::size_t i = 0; i < N; ++i) values[i] = direct_value_of_bytes(plan, keys[i], lens[i]);
+        lookalikes_ready = false;
+        spend(N * 4);
+    }
+
+    constexpr void collect_lookalikes(const direct_plan& plan) {
+        const bool windows = plan.compare == direct_compare::windows;
+        const std::uint64_t shortest = plan.feature == direct_feature::word && !windows ? 0 : plan.min_len;
+        const bool same_feature = direct_feature_in_window(plan);
+        std::uint64_t count = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            const std::uint64_t from = !windows && trimmed_lens[i] > shortest ? trimmed_lens[i] : shortest;
+            for (std::uint64_t len = from; len <= plan.max_len; ++len) {
+                if (len == lens[i]) continue;
+                lookalikes[count++] = same_feature ? values[i] + ((len - lens[i]) << plan.length_shift)
+                                    : windows ? direct_value_of_lookalike<Padded>(plan, keys[i], lens[i], len)
+                                    : direct_value_of_bytes(plan, keys[i], len);
+            }
+            lookalike_end[i] = count;
+        }
+        lookalikes_ready = true;
+        spend(count * (same_feature ? 2 : windows ? 24 : 8) + N);
+    }
+
+    constexpr bool length_is_implied(const direct_plan& plan) {
+        if (!lookalikes_ready) collect_lookalikes(plan);
+        std::uint64_t k = 0;
+        for (std::size_t i = 0; i < N; ++i)
+            for (; k < lookalike_end[i]; ++k)
+                if (direct_slot(plan, lookalikes[k]) == slots[i]) { spend(k + i); return false; }
+        spend(k + N);
+        return true;
+    }
+
+    constexpr bool accepts(const direct_plan& plan) {
+        if (!is_perfect(plan) || !length_is_implied(plan)) return false;
+        direct_empty_row_picker<Padded> picker{};
+        for (const std::uint64_t s : slots) picker.used[s] = true;
+        spend(plan.table_size + 4 * plan.max_len);
+        return picker.pick(plan);
+    }
+
+    constexpr bool search_bit_fields(direct_plan& plan) {
+        collect_values(plan);
+        const std::uint64_t widest = most_slots < direct_max_bit_field_slots ? most_slots : direct_max_bit_field_slots;
+        if (fewest_slots > widest) return false;
+        // A field that collides in the widest table collides in all of them.
+        bool separates[64]{};
+        plan.table_size = widest;
+        for (plan.bit_shift = 0; plan.bit_shift < 64; ++plan.bit_shift)
+            separates[plan.bit_shift] = is_perfect(plan);
+        for (plan.table_size = fewest_slots; plan.table_size <= widest; plan.table_size *= 2)
+            for (plan.bit_shift = 0; plan.bit_shift < 64; ++plan.bit_shift)
+                if (separates[plan.bit_shift] && accepts(plan)) return true;
+        plan.bit_shift = 0;
+        return false;
+    }
+
+    constexpr bool search_multipliers(direct_plan& plan) {
+        collect_values(plan);
+        for (std::size_t i = 0; i < N; ++i)
+            for (std::size_t j = 0; j < i; ++j)
+                if (values[i] == values[j]) { spend(N * i / 2); return false; }
+        spend(N * N / 2);
+        for (plan.table_size = fewest_slots; plan.table_size <= most_slots && plan.table_size <= N * 64; plan.table_size *= 2) {
+            std::uint64_t state = plan.table_size;
+            for (std::uint64_t seed = 0; seed < direct_seeds_per_size && budget != 0; ++seed) {
+                // splitmix64, forced odd
+                std::uint64_t m = (state += 0x9E3779B97F4A7C15ULL);
+                m = (m ^ (m >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                m = (m ^ (m >> 27)) * 0x94D049BB133111EBULL;
+                plan.multiplier = (m ^ (m >> 31)) | 1;
+                if (accepts(plan)) return true;
+            }
+        }
+        return false;
+    }
+
+    constexpr bool search(direct_plan& plan, bool multiply, direct_feature feature, std::uint64_t offset) {
+        plan.feature = feature;
+        plan.feature_offset = offset;
+        for (const std::uint64_t shift : {0, 1, 2, 3, 24, 48}) {
+            if (budget == 0) return false;
+            plan.length_shift = shift;
+            plan.multiplier = 0;
+            if (multiply ? search_multipliers(plan) : search_bit_fields(plan)) return true;
+        }
+        return false;
+    }
+
+    // Cheapest lookup first: features that need no dummy key, then one load
+    // anywhere in the part every key has, then masked words further in.
+    constexpr bool search_features(direct_plan& plan, bool multiply) {
+        const bool masked = plan.compare != direct_compare::windows;
+        if (masked && plan.window_count == 1) {
+            const bool front_costs_a_load = plan.compare == direct_compare::masked_word && multiply;
+            if (plan.short_keys_differ && !front_costs_a_load && search(plan, multiply, direct_feature::front, 0)) return true;
+            if (search(plan, multiply, direct_feature::word, 0)) return true;
+        }
+        for (std::uint64_t offset = 0; offset + plan.feature_size <= plan.min_len; ++offset) {
+            if (search(plan, multiply, direct_feature::back, offset)) return true;
+            if (search(plan, multiply, direct_feature::front, offset)) return true;
+        }
+        if (plan.compare == direct_compare::masked_chunks)
+            for (std::uint64_t offset = 0; offset + 8 <= direct_span(plan) && offset < plan.max_len; ++offset)
+                if (search(plan, multiply, direct_feature::word, offset)) return true;
+        return false;
+    }
+
+    constexpr char find_fill_byte(std::uint64_t min_len) const {
+        bool taken[256]{};
+        for (std::size_t i = 0; i < N; ++i)
+            if (lens[i] == min_len) taken[static_cast<unsigned char>(keys[i][0])] = true;
+        std::size_t b = 0;
+        while (taken[b]) ++b;       // N <= 255 leaves at least one byte free
+        return static_cast<char>(b);
+    }
+
+    constexpr direct_plan build() {
+        direct_plan plan{};
+        plan.min_len = lens[0];
+        for (const std::uint64_t len : lens) {
+            if (len < plan.min_len) plan.min_len = len;
+            if (len > plan.max_len) plan.max_len = len;
+        }
+        // The classic container handles the empty key and single-byte keys.
+        if (plan.min_len == 0 || plan.max_len == 1) return plan;
+        plan.fill_byte = find_fill_byte(plan.min_len);
+        plan.window_size = std::bit_floor(plan.min_len < 16 ? plan.min_len : 16);
+        plan.window_count = (plan.max_len + plan.window_size - 1) / plan.window_size;
+        if (plan.window_count <= (plan.window_size == 16 ? 4 : 2)) {
+            plan.compare = direct_compare::windows;
+            const std::uint64_t bytes = plan.window_count * plan.window_size;
+            plan.row_size = std::bit_ceil(bytes < 8 ? 8 : bytes);
+        } else if (plan.max_len <= 8) {
+            plan.compare = direct_compare::masked_word;
+            plan.window_count = 1;
+            plan.row_size = 8;
+        } else {
+            plan.compare = direct_compare::masked_chunks;
+            plan.window_size = 16;
+            plan.window_count = (plan.max_len + 15) / 16;
+            plan.row_size = std::bit_ceil(plan.window_count * 16);
+        }
+        plan.feature_size = std::bit_floor(plan.min_len < 8 ? plan.min_len : 8);
+        plan.short_keys_differ = true;
+        for (std::size_t i = 0; i < N; ++i)
+            if (trimmed_lens[i] < plan.min_len) plan.short_keys_differ = false;
+        fewest_slots = std::bit_ceil(N);
+        for (const std::uint64_t bytes : {direct_small_table_bytes, direct_max_table_bytes}) {
+            most_slots = bytes / plan.row_size;
+            if (fewest_slots > most_slots) continue;
+            // Long keys offer hundreds of bit fields; leave most of the work
+            // for the multiplies, which are far more likely to succeed.
+            const std::uint64_t reserved = budget - budget / 4;
+            budget /= 4;
+            plan.found = search_features(plan, false);
+            budget += reserved;
+            plan.found = plan.found || search_features(plan, true);
+            if (plan.found) break;
+            fewest_slots = most_slots * 2;
+        }
+        return plan;
+    }
+};
+
+// The budget keeps every search, successful or not, below Clang's default of
+// 2^20 constexpr steps. Copying more key bytes than this would use most of it.
+inline constexpr std::uint64_t direct_search_budget = 80000;
+inline constexpr std::uint64_t direct_max_key_bytes = 32768;
+
+template <const auto& Keys>
+consteval direct_plan direct_build() {
+    constexpr std::size_t N = Keys.size();
+    constexpr std::size_t Padded = [] {
+        std::size_t n = 16;
+        for (const auto& k : Keys)
+            if (k.size() > n) n = k.size();
+        return std::bit_ceil(n);
+    }();
+    if constexpr (N * Padded > direct_max_key_bytes) return {};
+    else return direct_planner<N, Padded>{Keys, direct_search_budget}.build();
+}
+
+} // namespace ConstexprCore::detail
+
+#endif // CONSTEXPRCORE_DETAIL_DIRECT_GENERATOR_H
+/* end file ConstexprCore/detail/direct_generator.h */
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define CONSTEXPRCORE_DIRECT_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CONSTEXPRCORE_DIRECT_ASAN 1
+#endif
+#endif
+#ifndef CONSTEXPRCORE_DIRECT_ASAN
+#define CONSTEXPRCORE_DIRECT_ASAN 0
+#endif
+
+namespace ConstexprCore {
+
+namespace detail {
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overread"
+#endif
+
+template <std::size_t Bytes>
+constexprcore_really_inline std::uint64_t direct_load(const char* p) noexcept {
+    using word_t = std::conditional_t<Bytes == 1, std::uint8_t,
+                   std::conditional_t<Bytes == 2, std::uint16_t,
+                   std::conditional_t<Bytes == 4, std::uint32_t, std::uint64_t>>>;
+    static_assert(sizeof(word_t) == Bytes);
+    word_t v;
+    std::memcpy(&v, p, Bytes);
+    return v;
+}
+
+// Is the object at p known to be shorter than Span? The optimizer may fold a
+// read past such an object (see page_safe_load_16), so it has to be copied
+// first. AddressSanitizer builds always copy, to report no false positives.
+// This is a constant and adds no runtime check.
+template <std::size_t Span>
+constexprcore_really_inline bool direct_known_short(const char* p) noexcept {
+    return CONSTEXPRCORE_DIRECT_ASAN || __builtin_object_size(p, 0) < Span;
+}
+
+// Could reading [p, p + Span) fault?
+template <std::size_t Span>
+constexprcore_really_inline bool direct_crosses_page(const char* p) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(p) & 4095) > 4096 - Span;
+}
+
+// Address arithmetic that may leave the C++ object; see sse2_mapped_offset.
+constexprcore_really_inline const char* direct_offset(const char* p, std::size_t off) noexcept {
+    return reinterpret_cast<const char*>(reinterpret_cast<std::uintptr_t>(p) + off);
+}
+
+// Bytes [off, off + 8) of a key of len bytes, zero-padded, reading nothing past
+// the key's end. It may read up to 8 bytes before p, so p must be more than 8
+// bytes into its page.
+constexprcore_really_inline std::uint64_t direct_load_word_at_page_end(const char* p, std::uint64_t off, std::uint64_t len) noexcept {
+    const auto wanted = static_cast<std::int64_t>(off);
+    const auto last = static_cast<std::int64_t>(len) - 8;
+    const std::int64_t from = last < wanted ? last : wanted;
+    const std::int64_t excess = wanted - from < 8 ? wanted - from : 8;
+    // Two shifts, because one shift by 64 bits would not clear the word.
+    return direct_load<8>(direct_offset(p, static_cast<std::size_t>(from))) >> (4 * excess) >> (4 * excess);
+}
+
+struct direct_key {
+    const char* data;
+    std::uint64_t len;
+};
+
+// Lengths outside [MinLen, MaxLen] become `dummy`, a key of MinLen bytes that
+// is not in the set. The bounds are one past the limit so that the select is a
+// cmovae: cmova also needs the zero flag, an extra micro-op on Intel.
+template <std::uint64_t MinLen, std::uint64_t MaxLen>
+constexprcore_really_inline direct_key direct_select_key(const char* p, std::uint64_t len, const char* dummy) noexcept {
+    if constexpr (MinLen == MaxLen) {
+        __asm__("cmp{q}\t{%[limit], %[len]|%[len], %[limit]}\n\t"
+                "cmovne{q}\t{%[dummy], %[p]|%[p], %[dummy]}"
+                : [p] "+r"(p) : [len] "r"(len), [dummy] "r"(dummy), [limit] "e"(MinLen) : "cc");
+        return {p, MinLen};
+    } else {
+        __asm__("cmp{q}\t{%[limit], %[delta]|%[delta], %[limit]}\n\t"
+                "cmovae{q}\t{%[dummy], %[p]|%[p], %[dummy]}\n\t"
+                "cmovae{q}\t{%[shortest], %[len]|%[len], %[shortest]}"
+                : [p] "+&r"(p), [len] "+r"(len)
+                : [delta] "r"(len - MinLen), [dummy] "r"(dummy), [shortest] "r"(MinLen), [limit] "e"(MaxLen - MinLen + 1)
+                : "cc");
+        return {p, len};
+    }
+}
+
+template <std::uint64_t MaxLen>
+constexprcore_really_inline std::uint64_t direct_zero_if_too_long(std::uint64_t len) noexcept {
+    __asm__("cmp{q}\t{%[limit], %[len]|%[len], %[limit]}\n\t"
+            "cmovae{q}\t{%[zero], %[len]|%[len], %[zero]}"
+            : [len] "+r"(len) : [zero] "r"(std::uint64_t{0}), [limit] "e"(MaxLen + 1) : "cc");
+    return len;
+}
+
+// Returns v, but the optimizer cannot tell. Among other things this stops GCC
+// from moving the two scalar window compares into a vector register, which
+// costs more than it saves.
+constexprcore_really_inline std::uint64_t direct_keep_scalar(std::uint64_t v) noexcept {
+    __asm__("" : "+r"(v));
+    return v;
+}
+
+inline constexpr std::uint64_t direct_word_masks[9] = {
+    0x0ULL, 0xFFULL, 0xFFFFULL, 0xFFFFFFULL, 0xFFFFFFFFULL,
+    0xFFFFFFFFFFULL, 0xFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFULL, ~0ULL,
+};
+
+// Span bytes of 0xFF, then Span zero bytes: reading at Span - len gives the
+// mask for a key of len bytes.
+template <std::size_t Span>
+struct direct_sliding_mask {
+    alignas(64) char bytes[Span * 2]{};
+    consteval direct_sliding_mask() noexcept {
+        for (std::size_t i = 0; i < Span; ++i) bytes[i] = static_cast<char>(0xFF);
+    }
+};
+template <std::size_t Span>
+inline constexpr direct_sliding_mask<Span> direct_sliding_mask_v{};
+
+// Masks for the 8 bytes at feature_offset, indexed by key length.
+template <direct_plan Plan>
+struct direct_feature_masks {
+    std::uint64_t words[Plan.max_len + 1]{};
+    consteval direct_feature_masks() noexcept {
+        for (std::uint64_t len = Plan.feature_offset + 1; len <= Plan.max_len; ++len)
+            words[len] = direct_word_masks[len - Plan.feature_offset < 8 ? len - Plan.feature_offset : 8];
+    }
+};
+template <direct_plan Plan>
+inline constexpr direct_feature_masks<Plan> direct_feature_masks_v{};
+
+// Where row byte i comes from in a zero-padded key of len bytes, or `none`.
+template <direct_plan Plan>
+constexpr std::uint64_t direct_row_source(std::uint64_t i, std::uint64_t len, std::uint64_t none) noexcept {
+    if (Plan.compare == direct_compare::masked_word) return i;
+    const std::uint64_t w = i / Plan.window_size;
+    if (w >= Plan.window_count) return none;
+    if (Plan.compare == direct_compare::windows)
+        return direct_window_start(Plan, w, len) + i % Plan.window_size;
+    return (w * 16 < direct_span(Plan) - 16 ? w * 16 : direct_span(Plan) - 16) + i % 16;
+}
+
+template <direct_plan Plan, std::uint64_t I>
+constexprcore_really_inline std::uint64_t direct_window_offset(std::uint64_t len) noexcept {
+    if constexpr ((I + 1) * Plan.window_size <= Plan.min_len) return I * Plan.window_size;
+    else if constexpr (I + 1 == Plan.window_count) return len - Plan.window_size;
+    else return direct_window_start(Plan, I, len);
+}
+
+template <direct_plan Plan, std::uint64_t I = 0>
+constexprcore_really_inline std::uint64_t direct_scalar_diff(const char* p, const char* row, std::uint64_t len) noexcept {
+    const std::uint64_t key = direct_keep_scalar(direct_load<Plan.window_size>(p + direct_window_offset<Plan, I>(len)));
+    const std::uint64_t diff = key ^ direct_load<Plan.window_size>(row + I * Plan.window_size);
+    if constexpr (I + 1 < Plan.window_count) return diff | direct_scalar_diff<Plan, I + 1>(p, row, len);
+    else return diff;
+}
+
+template <direct_plan Plan, std::uint64_t I = 0>
+constexprcore_really_inline __m128i direct_window_eq(const char* p, const char* row, std::uint64_t len) noexcept {
+    const __m128i eq = _mm_cmpeq_epi8(sse2_load_mapped_16(p + direct_window_offset<Plan, I>(len)),
+                                      sse2_load_mapped_16(row + I * 16));
+    if constexpr (I + 1 < Plan.window_count) return _mm_and_si128(eq, direct_window_eq<Plan, I + 1>(p, row, len));
+    else return eq;
+}
+
+template <direct_plan Plan, std::uint64_t I = 0>
+constexprcore_really_inline __m128i direct_masked_eq(const char* p, const char* mask, const char* row) noexcept {
+    constexpr std::uint64_t off = direct_row_source<Plan>(I * 16, 0, 0);
+    const __m128i key = _mm_and_si128(sse2_load_mapped_16(direct_offset(p, off)), sse2_load_mapped_16(mask + off));
+    const __m128i eq = _mm_cmpeq_epi8(key, sse2_load_mapped_16(row + I * 16));
+    if constexpr (I + 1 < Plan.window_count) return _mm_and_si128(eq, direct_masked_eq<Plan, I + 1>(p, mask, row));
+    else return eq;
+}
+
+// direct_masked_eq for a key that ends near a page end, 8 bytes at a time.
+template <direct_plan Plan, std::uint64_t I = 0>
+constexprcore_really_inline std::uint64_t direct_page_end_diff(const char* p, const char* row, std::uint64_t len) noexcept {
+    constexpr std::uint64_t off = direct_row_source<Plan>(I * 8, 0, 0);
+    const std::uint64_t diff = direct_load_word_at_page_end(p, off, len) ^ direct_load<8>(row + I * 8);
+    if constexpr (I + 1 < Plan.window_count * 2) return diff | direct_page_end_diff<Plan, I + 1>(p, row, len);
+    else return diff;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+} // namespace detail
+
+template <std::size_t N, typename ValueT, detail::direct_plan Plan>
+struct direct_perfect_hash_map {
+    static_assert(Plan.found, "direct_perfect_hash_map needs a successful plan");
+
+    using value_t = std::remove_const_t<ValueT>;
+    static constexpr std::size_t TABLE_SIZE = Plan.table_size;
+    static constexpr std::size_t SPAN = detail::direct_span(Plan);
+    static constexpr std::size_t PADDED = std::bit_ceil(SPAN);
+    static constexpr std::size_t NO_SLOT = ~std::size_t{0};
+
+    alignas(64) std::array<std::array<char, Plan.row_size>, TABLE_SIZE> rows_{};
+    std::array<value_t, TABLE_SIZE> slot_values_{};
+    alignas(16) std::array<char, PADDED> dummy_key_{};  // stands in for keys of impossible length
+
+    consteval direct_perfect_hash_map(const std::array<std::string_view, N>& keys,
+                                      const std::array<ValueT, N>& values) {
+        for (std::size_t c = 0; c < Plan.min_len; ++c) dummy_key_[c] = Plan.fill_byte;
+        detail::direct_empty_row_picker<PADDED> picker{};
+        std::array<bool, TABLE_SIZE> used{};
+        for (std::size_t i = 0; i < N; ++i) {
+            std::array<char, PADDED> padded{};
+            for (std::size_t c = 0; c < keys[i].size(); ++c) padded[c] = keys[i][c];
+            const std::size_t slot = detail::direct_slot(Plan, detail::direct_value_of_bytes(Plan, padded.data(), keys[i].size()));
+            if (used[slot]) throw "direct_perfect_hash_map: slot collision";
+            used[slot] = picker.used[slot] = true;
+            slot_values_[slot] = values[i];
+            rows_[slot] = make_row_(padded, keys[i].size());
+        }
+        if (!picker.pick(Plan)) throw "direct_perfect_hash_map: an empty slot is reachable";
+        for (std::size_t s = 0; s < TABLE_SIZE; ++s)
+            if (!used[s])
+                rows_[s] = make_row_(picker.candidate_bytes(Plan, picker.choice[s]), Plan.max_len);
+    }
+
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return N; }
+
+    [[nodiscard]] constexpr std::size_t table_size() const noexcept { return TABLE_SIZE; }
+
+    [[nodiscard]] constexpr std::string_view algorithm_name() const noexcept { return "direct"; }
+
+    [[nodiscard]] constexpr std::string algorithm_description() const {
+        std::string desc = "direct: v = ";
+        const std::string offset = std::to_string(Plan.feature_offset);
+        if (Plan.feature == detail::direct_feature::word)
+            desc += "bytes [" + offset + ", " + offset + " + 8) zero-padded";
+        else
+            desc += std::to_string(Plan.feature_size) + " byte(s) " + offset +
+                    (Plan.feature == detail::direct_feature::front ? " from the start" : " before the end");
+        desc += " + (len << " + std::to_string(Plan.length_shift) + "); slot = ";
+        if (Plan.multiplier == 0)
+            desc += "(v >> " + std::to_string(Plan.bit_shift) + ") & " + std::to_string(TABLE_SIZE - 1);
+        else
+            desc += "top " + std::to_string(std::countr_zero(TABLE_SIZE)) + " bits of v * " + std::to_string(Plan.multiplier);
+        desc += "; verify = ";
+        if (Plan.compare == detail::direct_compare::masked_word) return desc + "masked word";
+        return desc + std::to_string(Plan.window_count) + " x " + std::to_string(Plan.window_size) + "B " +
+               (Plan.compare == detail::direct_compare::windows ? "windows" : "masked chunks");
+    }
+
+    [[nodiscard]] constexpr constexprcore_really_inline bool contains(std::string_view key) const noexcept {
+        return find_slot_(key) != NO_SLOT;
+    }
+
+    [[nodiscard]] constexpr constexprcore_really_inline std::optional<ValueT> lookup(std::string_view key) const noexcept {
+        const std::size_t slot = find_slot_(key);
+        if (slot == NO_SLOT) return std::nullopt;
+        return slot_values_[slot];
+    }
+
+    static consteval std::array<char, Plan.row_size> make_row_(const std::array<char, PADDED>& key, std::size_t len) {
+        std::array<char, Plan.row_size> row{};
+        for (std::size_t i = 0; i < Plan.row_size; ++i) {
+            const std::size_t from = detail::direct_row_source<Plan>(i, len, PADDED);
+            if (from < PADDED) row[i] = key[from];
+        }
+        return row;
+    }
+
+    [[nodiscard]] constexpr constexprcore_really_inline std::size_t find_slot_(std::string_view key) const noexcept {
+        if consteval {
+            return find_slot_consteval_(key);
+        } else {
+            const char* p = key.data();
+            std::uint64_t len = key.size();
+            if constexpr (detail::direct_length_only_masks(Plan)) {
+                // An empty view may have a null data pointer.
+                if (len == 0) [[unlikely]] return NO_SLOT;
+                len = detail::direct_zero_if_too_long<Plan.max_len>(len);
+            } else {
+                const auto k = detail::direct_select_key<Plan.min_len, Plan.max_len>(p, len, dummy_key_.data());
+                p = k.data;
+                len = k.len;
+            }
+            if constexpr (Plan.compare == detail::direct_compare::windows) {
+                const std::size_t slot = detail::direct_slot(Plan, load_feature_(p, len) + (len << Plan.length_shift));
+                const char* row = rows_[slot].data();
+                if constexpr (Plan.window_size == 16)
+                    return _mm_movemask_epi8(detail::direct_window_eq<Plan>(p, row, len)) == 0xFFFF ? slot : NO_SLOT;
+                else
+                    return detail::direct_keep_scalar(detail::direct_scalar_diff<Plan>(p, row, len)) == 0 ? slot : NO_SLOT;
+            } else if constexpr (Plan.compare == detail::direct_compare::masked_word) {
+                return find_masked_word_(p, len);
+            } else {
+                return find_masked_chunks_(p, len);
+            }
+        }
+    }
+
+    [[nodiscard]] constexpr std::size_t find_slot_consteval_(std::string_view key) const noexcept {
+        if (key.size() < Plan.min_len || key.size() > Plan.max_len) return NO_SLOT;
+        const std::size_t slot = detail::direct_slot(Plan, detail::direct_value_of_bytes(Plan, key.data(), key.size()));
+        for (std::size_t i = 0; i < Plan.row_size; ++i) {
+            const std::size_t from = detail::direct_row_source<Plan>(i, key.size(), PADDED);
+            if (rows_[slot][i] != (from < key.size() ? key[from] : '\0')) return NO_SLOT;
+        }
+        return slot;
+    }
+
+    static constexprcore_really_inline std::uint64_t load_feature_(const char* p, std::uint64_t len) noexcept {
+        if constexpr (Plan.feature == detail::direct_feature::word)
+            return detail::direct_load<8>(detail::direct_offset(p, Plan.feature_offset)) & detail::direct_feature_masks_v<Plan>.words[len];
+        else if constexpr (Plan.feature == detail::direct_feature::front)
+            return detail::direct_load<Plan.feature_size>(p + Plan.feature_offset);
+        else
+            return detail::direct_load<Plan.feature_size>(p + len - Plan.feature_size - Plan.feature_offset);
+    }
+
+    [[nodiscard]] constexprcore_really_inline std::size_t find_masked_word_(const char* p, std::uint64_t len) const noexcept {
+        constexpr bool FRONT = Plan.feature == detail::direct_feature::front;
+        std::uint64_t word, feature;
+        if (detail::direct_known_short<8>(p)) {
+            char copy[8] = {};
+            for (std::uint64_t i = 0; i < len; ++i) copy[i] = p[i];
+            word = detail::direct_load<8>(copy);
+            feature = FRONT ? word & detail::direct_word_masks[Plan.feature_size] : word;
+        } else if (detail::direct_crosses_page<8>(p)) [[unlikely]] {
+            // The 8 bytes that end where the key ends: either they lie in p's
+            // page, or the key itself reaches the next one. A copy loop would
+            // become a memcpy call, and its spills slow the common path.
+            const std::uint64_t tail = detail::direct_load<8>(detail::direct_offset(p, len - 8));
+            word = (tail >> ((64 - 8 * len) & 63)) & detail::direct_word_masks[len];
+            feature = FRONT ? word & detail::direct_word_masks[Plan.feature_size] : word;
+        } else {
+            word = detail::direct_load<8>(p) & detail::direct_word_masks[len];
+            // The front bytes alone give the slot, so the row load can start
+            // without waiting for the mask.
+            if constexpr (FRONT) feature = detail::direct_load<Plan.feature_size>(p);
+            else feature = word;
+        }
+        const std::size_t slot = detail::direct_slot(Plan, feature + (len << Plan.length_shift));
+        return detail::direct_load<8>(rows_[slot].data()) == word ? slot : NO_SLOT;
+    }
+
+    [[nodiscard]] constexprcore_really_inline std::size_t find_masked_chunks_(const char* p, std::uint64_t len) const noexcept {
+        alignas(16) char copy[SPAN];
+        if (detail::direct_known_short<SPAN>(p)) {
+            std::memset(copy, 0, SPAN);
+            for (std::uint64_t i = 0; i < len; ++i) copy[i] = p[i];
+            p = copy;
+        } else if (detail::direct_crosses_page<SPAN>(p)) [[unlikely]] {
+            // No copy to the stack: reading one back in larger pieces than it
+            // was written in would stall.
+            // The length is hidden so that GCC does not compute len << shift
+            // before the branch for both paths, which slows the common one.
+            len = detail::direct_keep_scalar(len);
+            std::uint64_t feature;
+            if constexpr (Plan.feature == detail::direct_feature::back) {
+                feature = load_feature_(p, len);
+            } else {
+                feature = detail::direct_load_word_at_page_end(p, Plan.feature_offset, len);
+                if constexpr (Plan.feature == detail::direct_feature::front) feature &= detail::direct_word_masks[Plan.feature_size];
+            }
+            const std::size_t slot = detail::direct_slot(Plan, feature + (len << Plan.length_shift));
+            return detail::direct_page_end_diff<Plan>(p, rows_[slot].data(), len) == 0 ? slot : NO_SLOT;
+        }
+        const std::size_t slot = detail::direct_slot(Plan, load_feature_(p, len) + (len << Plan.length_shift));
+        const char* mask = detail::direct_sliding_mask_v<SPAN>.bytes + SPAN - len;
+        return _mm_movemask_epi8(detail::direct_masked_eq<Plan>(p, mask, rows_[slot].data())) == 0xFFFF ? slot : NO_SLOT;
+    }
+};
+
+// Keys that are single bytes forming one contiguous range (a-z, 0-9): one
+// compare covers both the byte and the length.
+template <std::size_t N, typename ValueT, std::uint8_t Lowest>
+struct direct_byte_range_map {
+    std::array<std::remove_const_t<ValueT>, N> values_{};
+
+    consteval direct_byte_range_map(const std::array<std::string_view, N>& keys, const std::array<ValueT, N>& values) {
+        for (std::size_t i = 0; i < N; ++i)
+            values_[static_cast<unsigned char>(keys[i][0]) - Lowest] = values[i];
+    }
+
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return N; }
+
+    [[nodiscard]] constexpr std::size_t table_size() const noexcept { return N; }
+
+    [[nodiscard]] constexpr std::string_view algorithm_name() const noexcept { return "direct-byte-range"; }
+
+    [[nodiscard]] constexpr std::string algorithm_description() const {
+        return "direct-byte-range: slot = key[0] + 256 * (len - 1) - " + std::to_string(Lowest) + "; hit if slot < " + std::to_string(N);
+    }
+
+    [[nodiscard]] constexpr constexprcore_really_inline bool contains(std::string_view key) const noexcept {
+        return !key.empty() && index_(key) < N;
+    }
+
+    [[nodiscard]] constexpr constexprcore_really_inline std::optional<ValueT> lookup(std::string_view key) const noexcept {
+        if (key.empty()) [[unlikely]] return std::nullopt;
+        const std::uint64_t i = index_(key);
+        if (i >= N) return std::nullopt;
+        return values_[i];
+    }
+
+    // key[0] + 256 * (len - 1) - Lowest. No real length is large enough for
+    // the product to wrap back into the range.
+    static constexpr constexprcore_really_inline std::uint64_t index_(std::string_view key) noexcept {
+        const std::uint64_t byte = static_cast<unsigned char>(key.data()[0]);
+        const std::uint64_t len = key.size();
+        if consteval {
+            return byte + 256 * (len - 1) - Lowest;
+        } else {
+            // One imul and one lea; compilers emit a longer shift/add chain.
+            std::uint64_t i;
+            __asm__("imul{q}\t{$256, %[len], %[i]|%[i], %[len], 256}\n\t"
+                    "lea{q}\t{%c[off](%[i],%[byte]), %[i]|%[i], [%[i]+%[byte]+%c[off]]}"
+                    : [i] "=&r"(i)
+                    : [len] "r"(len), [byte] "r"(byte), [off] "i"(-256 - static_cast<std::int64_t>(Lowest))
+                    : "cc");
+            return i;
+        }
+    }
+};
+
+namespace detail {
+
+template <std::size_t N>
+consteval std::uint8_t direct_lowest_byte(const std::array<std::string_view, N>& keys) {
+    std::uint8_t lowest = 255;
+    for (const auto& k : keys) {
+        const auto b = static_cast<std::uint8_t>(k.empty() ? 0 : k[0]);
+        if (b < lowest) lowest = b;
+    }
+    return lowest;
+}
+
+// Single bytes that fill [lowest, lowest + N) exactly once each.
+template <std::size_t N>
+consteval bool direct_is_byte_range(const std::array<std::string_view, N>& keys) {
+    const std::size_t lowest = direct_lowest_byte(keys);
+    std::array<bool, N> seen{};
+    for (const auto& k : keys) {
+        if (k.size() != 1) return false;
+        const std::size_t i = static_cast<unsigned char>(k[0]) - lowest;
+        if (i >= N || seen[i]) return false;
+        seen[i] = true;
+    }
+    return true;
+}
+
+} // namespace detail
+
+} // namespace ConstexprCore
+
+#endif // CONSTEXPRCORE_USE_DIRECT_MAP
+
+#endif // CONSTEXPRCORE_DIRECT_PERFECT_HASH_H
+/* end file ConstexprCore/direct_perfect_hash.h */
 
 // MaxKeyLen > 32: fixed-count 16-byte SIMD chunk comparison (branchless in the
 // key length) instead of the scalar byte loop. On by default wherever a SIMD
@@ -3766,7 +4698,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -3800,7 +4732,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -3828,7 +4760,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -4196,6 +5128,22 @@ consteval auto make_perfect_set_from_phf(
 // make_perfect_map
 // ============================================================================
 
+namespace detail {
+template <typename ValueT, typename... KVs>
+consteval auto make_classic_map() {
+    constexpr std::size_t N = sizeof...(KVs);
+    constexpr std::array<std::string_view, N> keys{KVs::key...};
+
+    constexpr std::array<ValueT, N> values{static_cast<ValueT>(KVs::value)...};
+
+    // Compute PHF once (determines table size + all data)
+    constexpr auto data = detail::compute_phf<N>(keys);
+    constexpr std::size_t M = data.table_size;
+    constexpr std::size_t MaxLen = detail::max_key_length(keys) > 0 ? detail::max_key_length(keys) : 1;
+    return perfect_hash_map<N, ValueT, M, MaxLen>{keys, values, data};
+}
+} // namespace detail
+
 template <typename... KVs>
 consteval auto make_perfect_map() {
     constexpr std::size_t N = sizeof...(KVs);
@@ -4207,15 +5155,25 @@ consteval auto make_perfect_map() {
         // See prefer_wide_container above.
         return make_wide_perfect_map<detail::kv_keys_v<KVs...>, detail::kv_values_v<ValueT, KVs...>>();
     } else {
-    constexpr std::array<std::string_view, N> keys{KVs::key...};
-
-    constexpr std::array<ValueT, N> values{static_cast<ValueT>(KVs::value)...};
-
-    // Compute PHF once (determines table size + all data)
-    constexpr auto data = detail::compute_phf<N>(keys);
-    constexpr std::size_t M = data.table_size;
-    constexpr std::size_t MaxLen = detail::max_key_length(keys) > 0 ? detail::max_key_length(keys) : 1;
-    return perfect_hash_map<N, ValueT, M, MaxLen>{keys, values, data};
+#if CONSTEXPRCORE_USE_DIRECT_MAP
+        // Prefer the direct lookup; the classic container takes every set it
+        // has no plan for (the empty key, scattered single bytes, sets whose
+        // bounded search fails).
+        constexpr auto& direct_keys = detail::kv_keys_v<KVs...>;
+        constexpr auto& direct_values = detail::kv_values_v<ValueT, KVs...>;
+        if constexpr (detail::direct_is_byte_range(direct_keys)) {
+            return direct_byte_range_map<N, ValueT, detail::direct_lowest_byte(direct_keys)>{direct_keys, direct_values};
+        } else {
+            constexpr auto plan = detail::direct_build<direct_keys>();
+            if constexpr (plan.found) {
+                return direct_perfect_hash_map<N, ValueT, plan>{direct_keys, direct_values};
+            } else {
+                return detail::make_classic_map<ValueT, KVs...>();
+            }
+        }
+#else
+        return detail::make_classic_map<ValueT, KVs...>();
+#endif
     }
 }
 

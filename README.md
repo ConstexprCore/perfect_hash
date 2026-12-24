@@ -471,6 +471,21 @@ The generator runs at compile time in two phases:
 
 At runtime, only the flat `asso_values` table, the selected positions, and a slot-to-key mapping survive — the lookup is a few additions and a single string comparison.
 
+### Direct lookups on x86-64
+
+With GCC and Clang on x86-64, `make_perfect_map` first looks for something simpler: a few
+key bytes plus the length, whose bits (or one multiply) give the slot without reading a table.
+The planner also proves at compile time that comparing the stored row is enough, so the lookup
+needs no length table and no empty-slot test:
+
+- no input of another length can match a stored key in the slot it hashes to;
+- every empty slot is filled with bytes that hash to a different slot.
+
+If the bounded search finds no such plan, or the set contains the empty key, you get the
+container described above. `algorithm_name()` returns `direct` or `direct-byte-range` when the
+direct lookup is in use. Define `CONSTEXPRCORE_USE_DIRECT_MAP=0` to turn it off.
+`make_perfect_set` and other targets are unchanged.
+
 
 ## License
 

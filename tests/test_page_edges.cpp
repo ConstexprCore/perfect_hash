@@ -59,6 +59,11 @@ constexpr auto counter_set = ConstexprCore::make_perfect_set<
     "total_items", "successful_operations", "failed_operations", "warnings", "errors",
     "retries", "bytes_processed", "records_read", "records_matched", "records_written">();
 
+// Every key has at least 8 bytes, so the scalar compare may load the first 8
+// at once, but only from inputs that have them.
+constexpr auto mime_set = ConstexprCore::make_perfect_set<
+    "text/css", "text/html", "text/plain", "image/png", "image/jpeg", "application/json">();
+
 template <typename Set>
 std::optional<std::size_t> expected_index(const Set& set, std::string_view probe) {
     for (std::size_t i = 0; i < set.size(); ++i)
@@ -117,5 +122,6 @@ TEST_CASE("classic lookups are exact for inputs that end at a protected page") {
     check_probes_before(header_set, end);
     check_probes_before(header15_set, end);
     check_probes_before(counter_set, end);
+    check_probes_before(mime_set, end);
 }
 #endif
