@@ -369,11 +369,17 @@ struct direct_perfect_hash_map {
     }
 
     [[nodiscard]] constexprcore_really_inline std::size_t find_masked_chunks_(const char* p, std::uint64_t len) const noexcept {
-        alignas(16) char copy[SPAN];
-        if (detail::direct_known_short<SPAN>(p) || detail::direct_crosses_page<SPAN>(p)) [[unlikely]] {
+        alignas(16) char copy[2 * SPAN];
+        if (detail::direct_known_short<SPAN>(p)) {
             std::memset(copy, 0, SPAN);
             for (std::uint64_t i = 0; i < len; ++i) copy[i] = p[i];
             p = copy;
+        } else if (detail::direct_crosses_page<SPAN>(p)) [[unlikely]] {
+            // As in find_masked_word_: take the SPAN bytes that end where the
+            // key ends, then read them back from the key's first byte on.
+            std::memcpy(copy, detail::direct_offset(p, len - SPAN), SPAN);
+            std::memset(copy + SPAN, 0, SPAN);
+            p = copy + SPAN - len;
         }
         const std::size_t slot = detail::direct_slot(Plan, load_feature_(p, len) + (len << Plan.length_shift));
         const char* mask = detail::direct_sliding_mask_v<SPAN>.bytes + SPAN - len;
