@@ -1,4 +1,4 @@
-/* auto-generated on 2026-11-14 23:42:17 +0000. Do not edit! */
+/* auto-generated on 2026-12-24 16:24:38 -0500. Do not edit! */
 /*
  * ConstexprCore perfect_hash 0.5.1 — single-header amalgamation.
  *
@@ -3766,7 +3766,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -3800,7 +3800,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -3828,7 +3828,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);

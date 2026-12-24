@@ -544,7 +544,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -578,7 +578,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
@@ -606,7 +606,7 @@ struct perfect_hash_set {
                 if consteval {
                     input_val = pack_input_(p, len);
                 } else {
-                    if (min_key_len_ >= 8) {
+                    if (min_key_len_ >= 8 && len >= 8) {
                         copy_bytes_(&input_val, p, 8);
                     } else {
                         input_val = pack_input_(p, len);
