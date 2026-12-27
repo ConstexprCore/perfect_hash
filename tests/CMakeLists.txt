@@ -20,6 +20,7 @@ add_executable(phf_tests
     test_classic_review.cpp
     test_page_edges.cpp
     test_key_length.cpp
+    test_value_scan_retry.cpp
 )
 
 target_link_libraries(phf_tests PRIVATE
@@ -53,6 +54,20 @@ foreach(position_budget IN ITEMS 1 2)
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /constexpr:steps1000000000>)
     doctest_discover_tests(${position_target} TEST_PREFIX "positions_${position_budget}:")
 endforeach()
+
+# With a single value-scan attempt the generator is the first-fit search of
+# v0.5.1. The retry tests then check that their key sets do fail without it.
+add_executable(phf_first_fit_only_tests main.cpp test_value_scan_retry.cpp)
+target_link_libraries(phf_first_fit_only_tests PRIVATE
+    ConstexprCore::perfect_hash doctest::doctest)
+target_compile_definitions(phf_first_fit_only_tests PRIVATE
+    CONSTEXPRCORE_GPERF_VALUE_SCAN_ATTEMPTS=1)
+target_compile_options(phf_first_fit_only_tests PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:GNU>:-fconstexpr-ops-limit=1000000000>
+    $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fconstexpr-steps=1000000000>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /constexpr:steps1000000000>)
+doctest_discover_tests(phf_first_fit_only_tests TEST_PREFIX "first_fit_only:")
 
 # Separate translation units let LTO expose short literal objects after the
 # lookup helpers have already been compiled and inlined once.
