@@ -1,4 +1,4 @@
-/* auto-generated on 2026-12-27 09:45:37 -0300. Do not edit! */
+/* auto-generated on 2026-12-27 17:40:32 -0300. Do not edit! */
 /*
  * ConstexprCore perfect_hash 0.5.1 — single-header amalgamation.
  *
@@ -862,8 +862,12 @@ consteval bool try_generate_gperf(
     // [0, search_limit) via a SplitMix64 coprime affine permutation
     // (start_v + t * odd_step) & (search_limit - 1) to break low-residue crowding.
     // Every attempt tries each value at most once per symbol, so each is
-    // bounded like first fit; the table found is never larger than the one
-    // first fit alone would find.
+    // bounded like first fit. A position-based table that first fit alone
+    // would find is still found, at the same size or at a smaller one.
+    // compute_phf as a whole can nevertheless return a larger table than it
+    // did without retries: when first fit fails at every size, the next
+    // family starts again from the smallest size, whereas a retry may succeed
+    // here at a larger one (rare; it needs at most 128 keys).
     std::array<std::size_t, N> phash{};
     bool all_assigned = false;
     for (std::size_t attempt = 0; attempt < GPERF_VALUE_SCAN_ATTEMPTS && !all_assigned; ++attempt) {

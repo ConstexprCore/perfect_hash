@@ -467,7 +467,7 @@ The gperf `.inc` baselines are pre-generated from the `.gperf` inputs in `benchm
 The generator runs at compile time in two phases:
 
 1. **Position selection** — choose a minimal set of character positions that distinguish all keys. Positions are ranked by discriminating power and selected via a bounded backtracking search.
-2. **Association-value solving** — assign a value to each (position, character) pair, most frequent first, such that `h(key) = len(key) + sum(asso[key[pos]])` maps every key to a unique slot. Each pair takes the first value that keeps apart the keys it can no longer separate later (first fit), and a value is never revised. First fit packs the keys into consecutive slots, so when it reaches a dead end the search retries in the same table from scattered starting values before the table is doubled. A retry never changes a table that first fit can build.
+2. **Association-value solving** — assign a value to each (position, character) pair, most frequent first, such that `h(key) = len(key) + sum(asso[key[pos]])` maps every key to a unique slot. Each pair takes the first value that keeps apart the keys it can no longer separate later (first fit), and a value is never revised. First fit packs the keys into consecutive slots, so when it reaches a dead end the search retries in the same table from scattered starting values before the table is doubled. At a size where first fit succeeds, the result is unchanged.
 
 At runtime, only the flat `asso_values` table, the selected positions, and a slot-to-key mapping survive — the lookup is a few additions and a single string comparison.
 
