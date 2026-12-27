@@ -1,4 +1,4 @@
-/* auto-generated on 2026-11-14 23:42:17 +0000. Do not edit! */
+/* auto-generated on 2026-12-27 09:45:37 -0300. Do not edit! */
 /*
  * ConstexprCore perfect_hash 0.5.1 — single-header amalgamation.
  *
@@ -404,6 +404,17 @@ static_assert(MAX_POSITIONS >= 1 && MAX_POSITIONS < 0xFE,
               "CONSTEXPRCORE_MAX_POSITIONS must be in [1, 253]");
 static constexpr std::size_t LAST_CHAR = std::size_t(-1);
 
+// Number of value-scan attempts of the position-based search at each table
+// size: one first-fit attempt, then scattered retries (see Phase 4 of
+// try_generate_gperf). Setting it to 1 restores the search of v0.5.1.
+#ifdef CONSTEXPRCORE_GPERF_VALUE_SCAN_ATTEMPTS
+static constexpr std::size_t GPERF_VALUE_SCAN_ATTEMPTS = CONSTEXPRCORE_GPERF_VALUE_SCAN_ATTEMPTS;
+#else
+static constexpr std::size_t GPERF_VALUE_SCAN_ATTEMPTS = 4;
+#endif
+static_assert(GPERF_VALUE_SCAN_ATTEMPTS >= 1,
+              "CONSTEXPRCORE_GPERF_VALUE_SCAN_ATTEMPTS must be at least 1");
+
 // Returned by select_positions when no distinguishing position set exists
 // within MAX_POSITIONS (or the bounded search could not find one). Callers
 // treat it as "this tier cannot handle the key set" and fall through to the
@@ -792,17 +803,19 @@ consteval bool try_generate_gperf(
     // For each symbol (p, c) we:
     //   1. Compute equivalence classes: keywords grouped by their set of
     //      undetermined symbols (after marking (p,c) as determined).
-    //   2. Try values v = 0, 1, ... for asso_values[p][c].
+    //   2. Try values v for asso_values[p][c].
     //   3. Accept the first v where, within every equivalence class,
     //      all partial hashes (mod M) are distinct.
-
-    // Track which (pos, char) pairs have been determined.
-    std::array<std::array<bool, 256>, MAX_POSITIONS> determined{};
-
-    // Partial hash for each keyword (sum of key length + determined asso_values).
-    std::array<std::size_t, N> phash{};
-    for (std::size_t k = 0; k < N; ++k)
-        phash[k] = keys[k].size();
+    //
+    // The order in which step 2 tries the values matters.  Trying v = 0, 1,
+    // 2, ... (first fit) keeps the values small, but it packs the keys into
+    // consecutive slots: a later symbol shared by several keys must move them
+    // together, and the few free slots left in a packed table rarely sit at
+    // the right distances from one another.  Starting each symbol at a
+    // pseudo-random value scatters the keys instead, and the search then
+    // fails about as rarely as random placement would.  Neither order wins on
+    // every key set (keys that tile the table favor first fit), so we try
+    // first fit, and scattered scans only if it reaches a dead end.
 
     // Equivalence class machinery: signatures and sorted order.
     //
@@ -823,97 +836,138 @@ consteval bool try_generate_gperf(
         }
     }
 
-    std::array<std::size_t, N> sig{};
+    std::array<std::size_t, N> initial_sig{};
     for (std::size_t k = 0; k < N; ++k) {
         std::size_t s = 0;
         for (std::size_t p = 0; p < num_positions; ++p) {
             std::size_t c = kchars[k][p];
             if (c < 256) s ^= salt[p][c];
         }
-        sig[k] = s;
+        initial_sig[k] = s;
     }
-    std::array<std::size_t, N> order{};
-    for (std::size_t k = 0; k < N; ++k) order[k] = k;
 
     // Collision detection via generation counter (avoids clearing a size-M
     // array for every equivalence class check).
     std::array<std::size_t, M> slot_gen{};
     std::size_t gen = 0;
 
-    // Search limit for each symbol's asso_value.
+    // Search limit for each symbol's asso_value (always a power of two >= 32).
     std::size_t search_limit = next_power_of_2(M);
     if (search_limit < 32) search_limit = 32;
+    const std::size_t limit_mask = search_limit - 1;
 
-    for (std::size_t si = 0; si < nsyms; ++si) {
-        std::size_t sp = syms[si].pos;
-        std::size_t sc = syms[si].ch;
-
-        // Mark (sp, sc) as determined *for signature purposes*: XOR its salt
-        // out of the signature of every key whose char at position sp is sc.
-        // After this step, sig[k] reflects the set of undetermined symbols
-        // minus (sp, sc), which is exactly what the equivalence-class
-        // invariant requires for the current iteration.
-        std::size_t sp_salt = salt[sp][sc];
-        for (std::size_t k = 0; k < N; ++k) {
-            if (kchars[k][sp] == sc) sig[k] ^= sp_salt;
+    // Attempt 0 runs deterministic first-fit (v = 0, 1, ..., search_limit - 1),
+    // preserving identical output on every existing succeeding key set.
+    // Attempts 1..3 retry only when first-fit hits a dead end, scanning
+    // [0, search_limit) via a SplitMix64 coprime affine permutation
+    // (start_v + t * odd_step) & (search_limit - 1) to break low-residue crowding.
+    // Every attempt tries each value at most once per symbol, so each is
+    // bounded like first fit; the table found is never larger than the one
+    // first fit alone would find.
+    std::array<std::size_t, N> phash{};
+    bool all_assigned = false;
+    for (std::size_t attempt = 0; attempt < GPERF_VALUE_SCAN_ATTEMPTS && !all_assigned; ++attempt) {
+        if (attempt > 0) {
+            for (std::size_t p = 0; p < num_positions; ++p)
+                for (std::size_t c = 0; c < 256; ++c)
+                    asso_values[p][c] = 0;
         }
+        for (std::size_t k = 0; k < N; ++k)
+            phash[k] = keys[k].size();
 
-        // Sort order[] by sig[] using insertion sort.  We keep order[] sorted
-        // between iterations; since only a handful of signatures change per
-        // iteration, insertion sort runs in ~O(N) on this near-sorted input
-        // (vs. the O(N^2) bubble sort that blew the constexpr ops limit).
-        for (std::size_t i = 1; i < N; ++i) {
-            std::size_t x = order[i];
-            std::size_t xs = sig[x];
-            std::size_t j = i;
-            while (j > 0 && sig[order[j - 1]] > xs) {
-                order[j] = order[j - 1];
-                --j;
+        std::array<std::size_t, N> sig = initial_sig;
+        std::array<std::size_t, N> order{};
+        for (std::size_t k = 0; k < N; ++k) order[k] = k;
+
+        bool attempt_ok = true;
+        for (std::size_t si = 0; si < nsyms; ++si) {
+            std::size_t sp = syms[si].pos;
+            std::size_t sc = syms[si].ch;
+
+            // Mark (sp, sc) as determined *for signature purposes*: XOR its salt
+            // out of the signature of every key whose char at position sp is sc.
+            // After this step, sig[k] reflects the set of undetermined symbols
+            // minus (sp, sc), which is exactly what the equivalence-class
+            // invariant requires for the current iteration.
+            std::size_t sp_salt = salt[sp][sc];
+            for (std::size_t k = 0; k < N; ++k) {
+                if (kchars[k][sp] == sc) sig[k] ^= sp_salt;
             }
-            order[j] = x;
-        }
 
-        // Try values for asso_values[sp][sc].
-        bool found = false;
-        for (std::size_t v = 0; v < search_limit && !found; ++v) {
-            bool collision = false;
-
-            // Scan equivalence classes (consecutive blocks with equal sig).
-            std::size_t ci = 0;
-            while (ci < N && !collision) {
-                std::size_t class_sig = sig[order[ci]];
-                std::size_t cj = ci;
-                while (cj < N && sig[order[cj]] == class_sig) ++cj;
-
-                // Only check classes with more than one member.
-                if (cj - ci > 1) {
-                    ++gen;
-                    for (std::size_t x = ci; x < cj; ++x) {
-                        std::size_t k = order[x];
-                        std::size_t h = phash[k];
-                        if (kchars[k][sp] == sc) h += v;
-                        h %= M;
-                        if (slot_gen[h] == gen) {
-                            collision = true;
-                            break;
-                        }
-                        slot_gen[h] = gen;
-                    }
+            // Sort order[] by sig[] using insertion sort.  We keep order[] sorted
+            // between iterations; since only a handful of signatures change per
+            // iteration, insertion sort runs in ~O(N) on this near-sorted input
+            // (vs. the O(N^2) bubble sort that blew the constexpr ops limit).
+            for (std::size_t i = 1; i < N; ++i) {
+                std::size_t x = order[i];
+                std::size_t xs = sig[x];
+                std::size_t j = i;
+                while (j > 0 && sig[order[j - 1]] > xs) {
+                    order[j] = order[j - 1];
+                    --j;
                 }
-                ci = cj;
+                order[j] = x;
             }
 
-            if (!collision) {
-                asso_values[sp][sc] = v;
-                for (std::size_t k = 0; k < N; ++k)
-                    if (kchars[k][sp] == sc) phash[k] += v;
-                found = true;
+            std::size_t start_v = 0;
+            std::size_t step_v = 1;
+            if (attempt > 0) {
+                std::uint64_t z = 0x9E3779B97F4A7C15ULL * (attempt * 4099ULL + si + 1ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                z ^= (z >> 31);
+                start_v = static_cast<std::size_t>(z) & limit_mask;
+                step_v = (static_cast<std::size_t>(z >> 32) | 1ULL) & limit_mask;
+            }
+
+            // Try values for asso_values[sp][sc].
+            bool found = false;
+            for (std::size_t t = 0; t < search_limit && !found; ++t) {
+                const std::size_t v = (start_v + t * step_v) & limit_mask;
+                bool collision = false;
+
+                // Scan equivalence classes (consecutive blocks with equal sig).
+                std::size_t ci = 0;
+                while (ci < N && !collision) {
+                    std::size_t class_sig = sig[order[ci]];
+                    std::size_t cj = ci;
+                    while (cj < N && sig[order[cj]] == class_sig) ++cj;
+
+                    // Only check classes with more than one member.
+                    if (cj - ci > 1) {
+                        ++gen;
+                        for (std::size_t x = ci; x < cj; ++x) {
+                            std::size_t k = order[x];
+                            std::size_t h = phash[k];
+                            if (kchars[k][sp] == sc) h += v;
+                            h %= M;
+                            if (slot_gen[h] == gen) {
+                                collision = true;
+                                break;
+                            }
+                            slot_gen[h] = gen;
+                        }
+                    }
+                    ci = cj;
+                }
+
+                if (!collision) {
+                    asso_values[sp][sc] = v;
+                    for (std::size_t k = 0; k < N; ++k)
+                        if (kchars[k][sp] == sc) phash[k] += v;
+                    found = true;
+                }
+            }
+
+            if (!found) {
+                attempt_ok = false;
+                break;
             }
         }
-
-        if (!found) return false;
-        determined[sp][sc] = true;
+        if (attempt_ok) all_assigned = true;
     }
+
+    if (!all_assigned) return false;
 
     // Phase 5: Build slot_to_key from final hash values.
     for (std::size_t i = 0; i < M; ++i) slot_to_key[i] = N;
